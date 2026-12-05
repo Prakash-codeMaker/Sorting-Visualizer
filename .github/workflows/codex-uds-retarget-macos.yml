@@ -72,7 +72,7 @@ jobs:
                           let mut request = [0u8; 4096];
                           let _ = stream.read(&mut request).expect("read HTTP request");
                           let response = format!(
-                              "HTTP/1.1 200 OK\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}",
+                              "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                               marker.len(),
                               marker
                           );
@@ -198,5 +198,5 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          cd codex-src
+          cd codex-src/codex-rs
           cargo test -p codex-network-proxy --lib http_plain_proxy_retargets_allowlisted_unix_socket_symlink -- --nocapture
