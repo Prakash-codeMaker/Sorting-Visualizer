@@ -1,0 +1,36 @@
+name: Hosted runner availability diagnostic
+
+on:
+  push:
+    branches:
+      - research/gh-hosted-runner-diagnostic-20261205
+
+permissions:
+  contents: read
+
+jobs:
+  runner-check:
+    name: Check ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - macos-15-intel
+          - macos-26
+          - ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - name: Report hosted runner platform
+        shell: bash
+        run: |
+          set -euxo pipefail
+          echo "HOSTED_RUNNER_DIAGNOSTIC_STARTED"
+          echo "RUNNER_OS=$RUNNER_OS"
+          echo "RUNNER_ARCH=$RUNNER_ARCH"
+          uname -a
+          uname -m
+          if command -v sw_vers >/dev/null 2>&1; then
+            sw_vers
+          fi
+          echo "HOSTED_RUNNER_DIAGNOSTIC_OK"
