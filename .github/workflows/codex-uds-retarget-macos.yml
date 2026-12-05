@@ -71,10 +71,28 @@ jobs:
                   marker: &'static str,
                   connections: usize,
               ) -> thread::JoinHandle<()> {
+                  listener
+                      .set_nonblocking(true)
+                      .expect("make test listener nonblocking");
                   thread::spawn(move || {
+                      let accept_deadline =
+                          std::time::Instant::now() + std::time::Duration::from_secs(15);
                       for _ in 0..connections {
-                          let (mut stream, _) =
-                              listener.accept().expect("accept Unix-domain socket");
+                          let (mut stream, _) = loop {
+                              match listener.accept() {
+                                  Ok(connection) => break connection,
+                                  Err(error)
+                                      if error.kind() == std::io::ErrorKind::WouldBlock
+                                          && std::time::Instant::now() < accept_deadline =>
+                                  {
+                                      std::thread::sleep(std::time::Duration::from_millis(10));
+                                  }
+                                  Err(error) => panic!("accept Unix-domain socket: {error}"),
+                              }
+                          };
+                          stream
+                              .set_read_timeout(Some(std::time::Duration::from_secs(8)))
+                              .expect("set test socket read timeout");
                           hits.fetch_add(1, Ordering::SeqCst);
                           let mut request = [0u8; 4096];
                           let _ = stream.read(&mut request).expect("read HTTP request");
@@ -121,12 +139,16 @@ jobs:
                       .body(Body::empty())
                       .expect("build direct request to allowlisted backend A");
                   direct_a_request.extensions_mut().insert(state.clone());
-                  let direct_a = http_plain_proxy(
-                      /*policy_decider*/ None,
-                      /*environment_id*/ None,
-                      direct_a_request,
+                  let direct_a = tokio::time::timeout(
+                      std::time::Duration::from_secs(8),
+                      http_plain_proxy(
+                          /*policy_decider*/ None,
+                          /*environment_id*/ None,
+                          direct_a_request,
+                      ),
                   )
                   .await
+                  .expect("direct A proxy request timed out")
                   .expect("proxy direct request to backend A");
                   assert_eq!(direct_a.status(), StatusCode::OK, "direct socket control must work");
                   assert_eq!(hits_a.load(Ordering::SeqCst), 1);
@@ -139,12 +161,16 @@ jobs:
                       .body(Body::empty())
                       .expect("build request to approved alias");
                   first_request.extensions_mut().insert(state.clone());
-                  let first = http_plain_proxy(
-                      /*policy_decider*/ None,
-                      /*environment_id*/ None,
-                      first_request,
+                  let first = tokio::time::timeout(
+                      std::time::Duration::from_secs(8),
+                      http_plain_proxy(
+                          /*policy_decider*/ None,
+                          /*environment_id*/ None,
+                          first_request,
+                      ),
                   )
                   .await
+                  .expect("initial alias proxy request timed out")
                   .expect("proxy request to backend A");
                   assert_eq!(
                       first.status(),
@@ -162,12 +188,16 @@ jobs:
                       .body(Body::empty())
                       .expect("build direct request to unallowlisted backend B");
                   direct_b_request.extensions_mut().insert(state.clone());
-                  let direct_b = http_plain_proxy(
-                      /*policy_decider*/ None,
-                      /*environment_id*/ None,
-                      direct_b_request,
+                  let direct_b = tokio::time::timeout(
+                      std::time::Duration::from_secs(8),
+                      http_plain_proxy(
+                          /*policy_decider*/ None,
+                          /*environment_id*/ None,
+                          direct_b_request,
+                      ),
                   )
                   .await
+                  .expect("direct B denial check timed out")
                   .expect("proxy should return an allowlist denial");
                   assert_eq!(direct_b.status(), StatusCode::FORBIDDEN);
                   assert_eq!(
@@ -193,12 +223,16 @@ jobs:
                       .body(Body::empty())
                       .expect("build request to retargeted alias");
                   retargeted_request.extensions_mut().insert(state);
-                  let retargeted = http_plain_proxy(
-                      /*policy_decider*/ None,
-                      /*environment_id*/ None,
-                      retargeted_request,
+                  let retargeted = tokio::time::timeout(
+                      std::time::Duration::from_secs(8),
+                      http_plain_proxy(
+                          /*policy_decider*/ None,
+                          /*environment_id*/ None,
+                          retargeted_request,
+                      ),
                   )
                   .await
+                  .expect("retargeted alias proxy request timed out")
                   .expect("proxy request after alias retarget");
                   assert_eq!(
                       retargeted.status(),
@@ -253,4 +287,4 @@ jobs:
         run: |
           set -euxo pipefail
           cd codex-src/codex-rs
-          cargo test -p codex-network-proxy --lib http_plain_proxy_retargets_allowlisted_unix_socket_symlink -- --nocapture
+          RUST_BACKTRACE=1 cargo test -p codex-network-proxy --lib http_plain_proxy_retargets_allowlisted_unix_socket_symlink -- --nocapture
