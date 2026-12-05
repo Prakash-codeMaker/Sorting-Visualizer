@@ -61,7 +61,11 @@ jobs:
                   use std::sync::atomic::{AtomicUsize, Ordering};
                   use std::thread;
 
-                  fn serve_many(
+                  let _ = tracing_subscriber::fmt()
+                  .with_max_level(tracing::Level::DEBUG)
+                  .try_init();
+
+              fn serve_many(
                   listener: UnixListener,
                   hits: Arc<AtomicUsize>,
                   marker: &'static str,
@@ -112,6 +116,7 @@ jobs:
                   let mut direct_a_request = Request::builder()
                       .method(Method::GET)
                       .uri("http://example.com/direct-a")
+                      .header("host", "example.com")
                       .header("x-unix-socket", target_a.to_str().unwrap())
                       .body(Body::empty())
                       .expect("build direct request to allowlisted backend A");
@@ -129,6 +134,7 @@ jobs:
                   let mut first_request = Request::builder()
                       .method(Method::GET)
                       .uri("http://example.com/first")
+                      .header("host", "example.com")
                       .header("x-unix-socket", alias.to_str().unwrap())
                       .body(Body::empty())
                       .expect("build request to approved alias");
@@ -151,6 +157,7 @@ jobs:
                   let mut direct_b_request = Request::builder()
                       .method(Method::GET)
                       .uri("http://example.com/direct-b")
+                      .header("host", "example.com")
                       .header("x-unix-socket", target_b.to_str().unwrap())
                       .body(Body::empty())
                       .expect("build direct request to unallowlisted backend B");
@@ -181,6 +188,7 @@ jobs:
                   let mut retargeted_request = Request::builder()
                       .method(Method::GET)
                       .uri("http://example.com/retargeted")
+                      .header("host", "example.com")
                       .header("x-unix-socket", alias.to_str().unwrap())
                       .body(Body::empty())
                       .expect("build request to retargeted alias");
