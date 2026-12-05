@@ -1,0 +1,202 @@
+name: Codex Unix socket symlink retarget integration test
+
+on:
+  push:
+    branches:
+      - research/codex-uds-retarget-real-macos-20261205
+
+permissions:
+  contents: read
+
+jobs:
+  macos-proxy-integration:
+    name: Real Codex proxy integration on macOS 15 Intel
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_NET_RETRY: 3
+    steps:
+      - name: Report actual runner and Rust toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sw_vers
+          uname -a
+          uname -m
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          cargo --version
+          rustc --version
+
+      - name: Fetch pinned Codex source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch rust-v0.174.0 https://github.com/openai/codex.git codex-src
+          cd codex-src
+          echo "CODEX_SOURCE_COMMIT=$(git rev-parse HEAD)" | tee "$GITHUB_WORKSPACE/codex-source-commit.txt"
+          git status --short
+
+      - name: Inject production-proxy symlink retarget test
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("codex-src/codex-rs/network-proxy/src/http_proxy.rs")
+          source = path.read_text()
+          anchor = '    #[tokio::test]\n    async fn http_connect_accept_denies_denylisted_host() {'
+          test = r'''
+              #[cfg(target_os = "macos")]
+              #[tokio::test(flavor = "current_thread")]
+              async fn http_plain_proxy_retargets_allowlisted_unix_socket_symlink() {
+                  use std::io::{Read, Write};
+                  use std::os::unix::fs::symlink;
+                  use std::os::unix::net::UnixListener;
+                  use std::sync::atomic::{AtomicUsize, Ordering};
+                  use std::thread;
+
+                  fn serve_one(
+                      listener: UnixListener,
+                      hits: Arc<AtomicUsize>,
+                      marker: &'static str,
+                  ) -> thread::JoinHandle<()> {
+                      thread::spawn(move || {
+                          let (mut stream, _) =
+                              listener.accept().expect("accept Unix-domain socket");
+                          hits.fetch_add(1, Ordering::SeqCst);
+                          let mut request = [0u8; 4096];
+                          let _ = stream.read(&mut request).expect("read HTTP request");
+                          let response = format!(
+                              "HTTP/1.1 200 OK\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}",
+                              marker.len(),
+                              marker
+                          );
+                          stream
+                              .write_all(response.as_bytes())
+                              .expect("write HTTP response");
+                          stream.flush().expect("flush HTTP response");
+                      })
+                  }
+
+                  let directory = tempfile::tempdir().expect("create temporary directory");
+                  let target_a = directory.path().join("backend-a.sock");
+                  let target_b = directory.path().join("backend-b.sock");
+                  let alias = directory.path().join("allowed.sock");
+
+                  let listener_a = UnixListener::bind(&target_a).expect("bind backend A");
+                  let listener_b = UnixListener::bind(&target_b).expect("bind backend B");
+                  let hits_a = Arc::new(AtomicUsize::new(0));
+                  let hits_b = Arc::new(AtomicUsize::new(0));
+                  let server_a = serve_one(listener_a, hits_a.clone(), "BACKEND_A");
+                  let server_b = serve_one(listener_b, hits_b.clone(), "BACKEND_B");
+
+                  symlink(&target_a, &alias).expect("create initially approved alias");
+                  let mut network = NetworkProxyConfig::default();
+                  network.set_allow_unix_sockets(vec![
+                      alias.to_string_lossy().into_owned()
+                  ]);
+                  let state = Arc::new(network_proxy_state_for_policy(network));
+
+                  let mut first_request = Request::builder()
+                      .method(Method::GET)
+                      .uri("http://example.com/first")
+                      .header("x-unix-socket", alias.to_str().unwrap())
+                      .body(Body::empty())
+                      .expect("build request to approved alias");
+                  first_request.extensions_mut().insert(state.clone());
+                  let first = http_plain_proxy(
+                      /*policy_decider*/ None,
+                      /*environment_id*/ None,
+                      first_request,
+                  )
+                  .await
+                  .expect("proxy request to backend A");
+                  assert_eq!(
+                      first.status(),
+                      StatusCode::OK,
+                      "the initially approved alias should reach backend A"
+                  );
+                  assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+                  assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+                  let mut direct_b_request = Request::builder()
+                      .method(Method::GET)
+                      .uri("http://example.com/direct-b")
+                      .header("x-unix-socket", target_b.to_str().unwrap())
+                      .body(Body::empty())
+                      .expect("build direct request to unallowlisted backend B");
+                  direct_b_request.extensions_mut().insert(state.clone());
+                  let direct_b = http_plain_proxy(
+                      /*policy_decider*/ None,
+                      /*environment_id*/ None,
+                      direct_b_request,
+                  )
+                  .await
+                  .expect("proxy should return an allowlist denial");
+                  assert_eq!(direct_b.status(), StatusCode::FORBIDDEN);
+                  assert_eq!(
+                      direct_b.headers().get("x-proxy-error").unwrap(),
+                      "blocked-by-allowlist"
+                  );
+                  assert_eq!(
+                      hits_b.load(Ordering::SeqCst),
+                      0,
+                      "direct access to backend B must not reach its listener"
+                  );
+
+                  let replacement = directory.path().join("allowed.sock.new");
+                  symlink(&target_b, &replacement).expect("create replacement alias");
+                  std::fs::rename(&replacement, &alias)
+                      .expect("atomically retarget the approved alias");
+
+                  let mut retargeted_request = Request::builder()
+                      .method(Method::GET)
+                      .uri("http://example.com/retargeted")
+                      .header("x-unix-socket", alias.to_str().unwrap())
+                      .body(Body::empty())
+                      .expect("build request to retargeted alias");
+                  retargeted_request.extensions_mut().insert(state);
+                  let retargeted = http_plain_proxy(
+                      /*policy_decider*/ None,
+                      /*environment_id*/ None,
+                      retargeted_request,
+                  )
+                  .await
+                  .expect("proxy request after alias retarget");
+                  assert_eq!(
+                      retargeted.status(),
+                      StatusCode::OK,
+                      "the exact allowlisted path was accepted after it pointed to B"
+                  );
+                  assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+                  assert_eq!(
+                      hits_b.load(Ordering::SeqCst),
+                      1,
+                      "the proxy should have opened backend B through the retargeted alias"
+                  );
+
+                  server_a.join().expect("backend A server thread");
+                  server_b.join().expect("backend B server thread");
+                  println!(
+                      "CODEX_PROXY_UDS_RETARGET_REPRODUCED: alias reached A, direct B denied, retargeted alias reached B"
+                  );
+              }
+
+          '''
+          if source.count(anchor) != 1:
+              raise SystemExit("Expected unique insertion anchor was not found in pinned Codex source")
+          path.write_text(source.replace(anchor, test + anchor, 1))
+          print("INJECTED_TEST_INTO_CODEX_NETWORK_PROXY_SOURCE")
+          PY
+
+      - name: Run the real Codex network-proxy integration test
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd codex-src
+          cargo test -p codex-network-proxy --lib http_plain_proxy_retargets_allowlisted_unix_socket_symlink -- --nocapture
