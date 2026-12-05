@@ -34,3 +34,57 @@ jobs:
             sw_vers
           fi
           echo "HOSTED_RUNNER_DIAGNOSTIC_OK"
+
+      - name: Smoke-test local Unix-socket symlink retargeting (macOS only)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import os
+          import socket
+          import tempfile
+          import threading
+          from pathlib import Path
+
+          def start_listener(path: Path, marker: bytes):
+              listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+              listener.bind(str(path))
+              listener.listen(1)
+              def serve():
+                  conn, _ = listener.accept()
+                  try:
+                      conn.recv(1024)
+                      conn.sendall(marker)
+                  finally:
+                      conn.close()
+                      listener.close()
+              thread = threading.Thread(target=serve, daemon=True)
+              thread.start()
+              return thread
+
+          def request(path: Path) -> bytes:
+              client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+              client.connect(str(path))
+              client.sendall(b"smoke-test")
+              response = client.recv(128)
+              client.close()
+              return response
+
+          with tempfile.TemporaryDirectory(prefix="uds-retarget-smoke-") as raw:
+              root = Path(raw)
+              a = root / "backend-a.sock"
+              b = root / "backend-b.sock"
+              alias = root / "allowed.sock"
+              thread_a = start_listener(a, b"LISTENER_A")
+              thread_b = start_listener(b, b"LISTENER_B")
+              os.symlink(a.name, alias)
+              assert request(alias) == b"LISTENER_A"
+              temporary = root / "allowed.sock.new"
+              os.symlink(b.name, temporary)
+              os.replace(temporary, alias)
+              assert request(alias) == b"LISTENER_B"
+              thread_a.join(timeout=2)
+              thread_b.join(timeout=2)
+              print("MACOS_UNIX_SOCKET_SYMLINK_RETARGET_SMOKE_OK")
+          PY
