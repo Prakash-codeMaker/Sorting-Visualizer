@@ -61,19 +61,21 @@ jobs:
                   use std::sync::atomic::{AtomicUsize, Ordering};
                   use std::thread;
 
-                  fn serve_one(
-                      listener: UnixListener,
-                      hits: Arc<AtomicUsize>,
-                      marker: &'static str,
-                  ) -> thread::JoinHandle<()> {
-                      thread::spawn(move || {
+                  fn serve_many(
+                  listener: UnixListener,
+                  hits: Arc<AtomicUsize>,
+                  marker: &'static str,
+                  connections: usize,
+              ) -> thread::JoinHandle<()> {
+                  thread::spawn(move || {
+                      for _ in 0..connections {
                           let (mut stream, _) =
                               listener.accept().expect("accept Unix-domain socket");
                           hits.fetch_add(1, Ordering::SeqCst);
                           let mut request = [0u8; 4096];
                           let _ = stream.read(&mut request).expect("read HTTP request");
                           let response = format!(
-                              "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                              "HTTP/1.1 200 OK\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}",
                               marker.len(),
                               marker
                           );
@@ -81,8 +83,9 @@ jobs:
                               .write_all(response.as_bytes())
                               .expect("write HTTP response");
                           stream.flush().expect("flush HTTP response");
-                      })
-                  }
+                      }
+                  })
+              }
 
                   let directory = tempfile::tempdir().expect("create temporary directory");
                   let target_a = directory.path().join("backend-a.sock");
@@ -93,15 +96,35 @@ jobs:
                   let listener_b = UnixListener::bind(&target_b).expect("bind backend B");
                   let hits_a = Arc::new(AtomicUsize::new(0));
                   let hits_b = Arc::new(AtomicUsize::new(0));
-                  let server_a = serve_one(listener_a, hits_a.clone(), "BACKEND_A");
-                  let server_b = serve_one(listener_b, hits_b.clone(), "BACKEND_B");
+                  let server_a = serve_many(listener_a, hits_a.clone(), "BACKEND_A", 2);
+                  let server_b = serve_many(listener_b, hits_b.clone(), "BACKEND_B", 1);
 
                   symlink(&target_a, &alias).expect("create initially approved alias");
                   let mut network = NetworkProxyConfig::default();
                   network.set_allow_unix_sockets(vec![
-                      alias.to_string_lossy().into_owned()
+                      alias.to_string_lossy().into_owned(),
+                      target_a.to_string_lossy().into_owned(),
                   ]);
                   let state = Arc::new(network_proxy_state_for_policy(network));
+
+                  // Positive control: confirm the production connector reaches A
+                  // by its real pathname before testing the symlink alias.
+                  let mut direct_a_request = Request::builder()
+                      .method(Method::GET)
+                      .uri("http://example.com/direct-a")
+                      .header("x-unix-socket", target_a.to_str().unwrap())
+                      .body(Body::empty())
+                      .expect("build direct request to allowlisted backend A");
+                  direct_a_request.extensions_mut().insert(state.clone());
+                  let direct_a = http_plain_proxy(
+                      /*policy_decider*/ None,
+                      /*environment_id*/ None,
+                      direct_a_request,
+                  )
+                  .await
+                  .expect("proxy direct request to backend A");
+                  assert_eq!(direct_a.status(), StatusCode::OK, "direct socket control must work");
+                  assert_eq!(hits_a.load(Ordering::SeqCst), 1);
 
                   let mut first_request = Request::builder()
                       .method(Method::GET)
@@ -122,7 +145,7 @@ jobs:
                       StatusCode::OK,
                       "the initially approved alias should reach backend A"
                   );
-                  assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+                  assert_eq!(hits_a.load(Ordering::SeqCst), 2);
                   assert_eq!(hits_b.load(Ordering::SeqCst), 0);
 
                   let mut direct_b_request = Request::builder()
@@ -174,7 +197,7 @@ jobs:
                       StatusCode::OK,
                       "the exact allowlisted path was accepted after it pointed to B"
                   );
-                  assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+                  assert_eq!(hits_a.load(Ordering::SeqCst), 2);
                   assert_eq!(
                       hits_b.load(Ordering::SeqCst),
                       1,
