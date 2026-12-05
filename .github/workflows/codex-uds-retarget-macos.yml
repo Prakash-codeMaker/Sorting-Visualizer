@@ -15,7 +15,8 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: never
-      CARGO_NET_RETRY: 3
+      CARGO_NET_RETRY: 5
+      CARGO_NET_GIT_FETCH_WITH_CLI: true
     steps:
       - name: Report actual runner and Rust toolchain
         shell: bash
@@ -192,6 +193,28 @@ jobs:
               raise SystemExit("Expected unique insertion anchor was not found in pinned Codex source")
           path.write_text(source.replace(anchor, test + anchor, 1))
           print("INJECTED_TEST_INTO_CODEX_NETWORK_PROXY_SOURCE")
+          PY
+
+      - name: Exclude unrelated V8 proof-of-concept from focused workspace resolution
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("codex-src/codex-rs/Cargo.toml")
+          lines = path.read_text().splitlines(keepends=True)
+          member = [line for line in lines if line.strip() == '"v8-poc",']
+          patch = [
+              line for line in lines
+              if line.startswith('v8 = { git = "https://github.com/openai-oss-forks/rusty_v8.git"')
+          ]
+          if len(member) != 1 or len(patch) != 1:
+              raise SystemExit("Expected exactly one unrelated v8-poc member and V8 git patch")
+          lines.remove(member[0])
+          lines.remove(patch[0])
+          path.write_text("".join(lines))
+          print("EXCLUDED_UNRELATED_V8_POC_AND_GIT_PATCH; PRODUCTION_PROXY_SOURCE_UNCHANGED")
           PY
 
       - name: Run the real Codex network-proxy integration test
