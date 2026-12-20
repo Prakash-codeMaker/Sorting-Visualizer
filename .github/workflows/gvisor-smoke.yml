@@ -42,3 +42,15 @@ jobs:
           docker run --rm --runtime=runsc hello-world
           docker run --rm --runtime=runsc alpine:3.21 sh -c 'id; uname -a; test -r /proc/self/status'
           echo "GVISOR_RUNTIME_SMOKE_PASS"
+
+      - name: Verify HostUDS create capability on a disposable bind mount
+        shell: bash
+        run: |
+          set -euxo pipefail
+          host_dir="$RUNNER_TEMP/gvisor-host-uds"
+          mkdir -p "$host_dir"
+          docker run --rm --runtime=runsc --mount "type=bind,src=$host_dir,dst=/host-share" python:3.12-alpine python -c 'import socket; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind("/host-share/host-uds-smoke.sock"); print("HOST_UDS_SOCKET_BOUND")'
+          test -S "$host_dir/host-uds-smoke.sock"
+          stat "$host_dir/host-uds-smoke.sock"
+          rm "$host_dir/host-uds-smoke.sock"
+          echo "HOST_UDS_CREATE_SMOKE_PASS"
