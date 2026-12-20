@@ -1,0 +1,44 @@
+name: gVisor runtime installation smoke test
+
+on:
+  push:
+    branches:
+      - codex/runner-availability-probe-20261220
+
+permissions:
+  contents: read
+
+jobs:
+  gvisor-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install official gVisor package
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y apt-transport-https ca-certificates curl gnupg
+          sudo install -d -m 0755 /usr/share/keyrings
+          curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y runsc
+          runsc --version
+
+      - name: Configure Docker runsc runtime with DirectFS and HostUDS enabled
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo runsc install --runtime runsc -- --directfs=true --host-uds=create
+          sudo systemctl restart docker
+          docker info --format '{{json .Runtimes}}'
+
+      - name: Run native and gVisor smoke containers
+        shell: bash
+        run: |
+          set -euxo pipefail
+          docker run --rm hello-world
+          docker run --rm --runtime=runsc hello-world
+          docker run --rm --runtime=runsc alpine:3.21 sh -c 'id; uname -a; test -r /proc/self/status'
+          echo "GVISOR_RUNTIME_SMOKE_PASS"
