@@ -1,0 +1,20 @@
+name: Public hosted runner availability probe
+
+on:
+  push:
+    branches:
+      - codex/runner-availability-probe-20261220
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Report public hosted runner availability
+        run: |
+          echo "PUBLIC_RUNNER_ASSIGNED"
+          id
+          uname -a
+          grep -E '^(CapEff|CapBnd|NoNewPrivs):' /proc/self/status
